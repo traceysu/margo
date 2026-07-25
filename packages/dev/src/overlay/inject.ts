@@ -520,6 +520,136 @@ export function start(opts: StartOptions): void {
   };
   root.appendChild(fabMain);
 
+  // Draggable FAB — the pill (and the whole tray stack anchored to it via
+  // --margo-fab-right/--margo-fab-bottom, see injectStyles) can be moved
+  // anywhere in the viewport by dragging. A movement threshold below
+  // distinguishes a drag from a plain click so the existing click
+  // delegation above (eye toggle, account trigger, tray open) keeps
+  // working unchanged for actual clicks.
+  const FAB_DRAG_MARGIN = 4;
+  const FAB_DRAG_THRESHOLD = 4;
+  const fabPosKey = "margo:fabPos";
+  const readPx = (value: string): number => parseFloat(value) || 0;
+  const clampFabAxis = (value: number, size: number, viewport: number): number => {
+    const max = Math.max(FAB_DRAG_MARGIN, viewport - size - FAB_DRAG_MARGIN);
+    return Math.min(Math.max(value, FAB_DRAG_MARGIN), max);
+  };
+  const clampFabRight = (right: number): number =>
+    clampFabAxis(right, fabMain.offsetWidth || 40, window.innerWidth);
+  const clampFabBottom = (bottom: number): number =>
+    clampFabAxis(bottom, fabMain.offsetHeight || 40, window.innerHeight);
+  const applyFabPosition = (right: number, bottom: number): void => {
+    root.style.setProperty("--margo-fab-right", `${right}px`);
+    root.style.setProperty("--margo-fab-bottom", `${bottom}px`);
+  };
+  // Single getComputedStyle(root) read for both axes — cheaper than calling
+  // it twice (once per property) at every call site, and every call site
+  // needs both values together anyway (capture on drag-start, persist on
+  // drag-end, re-clamp on resize).
+  const currentFabPosition = (): { right: number; bottom: number } => {
+    const style = getComputedStyle(root);
+    return {
+      right: readPx(style.getPropertyValue("--margo-fab-right")),
+      bottom: readPx(style.getPropertyValue("--margo-fab-bottom")),
+    };
+  };
+
+  // Restore a previously-dragged position, clamped in case the viewport
+  // shrank since it was saved (e.g. a narrower window, or a different
+  // monitor). Falls back to the default bottom-right corner (the CSS
+  // defaults) on first run or if the stored value is missing/corrupt.
+  try {
+    const raw = localStorage.getItem(fabPosKey);
+    if (raw) {
+      const saved = JSON.parse(raw) as { right?: number; bottom?: number };
+      if (typeof saved.right === "number" && typeof saved.bottom === "number") {
+        applyFabPosition(clampFabRight(saved.right), clampFabBottom(saved.bottom));
+      }
+    }
+  } catch {
+    // Corrupt/foreign localStorage value — ignore, default position stands.
+  }
+
+  fabMain.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return; // left-click/primary drag only
+    // Stops the browser from starting a native text selection during the
+    // sub-threshold movement below (before we've decided this is a drag).
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const start = currentFabPosition();
+    let dragging = false;
+    // Registered on `document` in capture phase the moment a real drag is
+    // detected (see onMove below), and always removed in endDrag.
+    // Clamping means the pill can stop moving before the cursor does — drag
+    // fast enough toward an edge and the mouse overshoots past where the
+    // pill actually is. When that happens, mouseup/click land on whatever
+    // host-page element is under the cursor, NOT on the pill (click-target
+    // resolution walks up to the common ancestor of the mousedown and
+    // mouseup targets, which typically isn't fabMain at all). Left
+    // unhandled, that stray click could open the tray unexpectedly and, far
+    // worse, actually activate a real element in the host app (submit,
+    // delete, navigate — margo runs inside someone else's page). Capturing
+    // the click at `document` and stopping it there suppresses it
+    // regardless of where it lands, before it reaches anything else.
+    let suppressNextClick: ((ev: MouseEvent) => void) | null = null;
+
+    const onMove = (moveEvent: MouseEvent): void => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!dragging && Math.hypot(dx, dy) < FAB_DRAG_THRESHOLD) return;
+      if (!dragging) {
+        dragging = true;
+        fabMain.classList.add("margo-fab-dragging");
+        suppressNextClick = (ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+        };
+        document.addEventListener("click", suppressNextClick, { capture: true, once: true });
+      }
+      applyFabPosition(clampFabRight(start.right - dx), clampFabBottom(start.bottom - dy));
+    };
+    // `endDrag` runs on both mouseup and blur, but the two need different
+    // handling for `suppressNextClick`: after a real mouseup, the browser
+    // dispatches `click` as a separate event immediately afterward, so the
+    // suppressor must stay attached — `{ once: true }` removes it once that
+    // click has actually been caught. After a blur, no mouseup/click is
+    // coming from this interaction at all, so the suppressor has to be torn
+    // down explicitly here or it would sit around and swallow whatever
+    // unrelated click happens next.
+    const endDrag = (fromBlur: boolean): void => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("blur", onBlur);
+      if (dragging) {
+        fabMain.classList.remove("margo-fab-dragging");
+        localStorage.setItem(fabPosKey, JSON.stringify(currentFabPosition()));
+      }
+      if (fromBlur && suppressNextClick) {
+        document.removeEventListener("click", suppressNextClick, true);
+        suppressNextClick = null;
+      }
+    };
+    const onMouseUp = (): void => endDrag(false);
+    const onBlur = (): void => endDrag(true);
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onMouseUp);
+    // Safety net: if the button is released outside the browser window (or
+    // the window loses focus mid-drag — alt-tab, devtools stealing focus,
+    // etc.), no `mouseup` reaches the page at all. Without this, the drag
+    // listeners above would never be torn down. `blur` reliably fires in
+    // all of those cases, so it ends the drag as if the mouse had been
+    // released right where it last was.
+    window.addEventListener("blur", onBlur);
+  });
+
+  // Re-clamp on viewport resize so the pill can't be stranded off-screen
+  // (e.g. it was dragged near an edge, then the window/devtools resized).
+  window.addEventListener("resize", () => {
+    const pos = currentFabPosition();
+    applyFabPosition(clampFabRight(pos.right), clampFabBottom(pos.bottom));
+  });
+
   // Account popover — anchored above the FAB pill, opens when the user
   // clicks their avatar chip inside the pill. Holds identity (who am I,
   // which project, what role) and account actions (sign out for now).
@@ -3030,6 +3160,15 @@ function injectStyles(): void {
       --margo-primary: hsl(240 5.9% 10%);
       --margo-primary-fg: hsl(0 0% 98%);
       --margo-radius: 0.5rem;
+      /* FAB pill's anchor position, measured from the bottom-right corner
+         (matches the fixed-position idiom every sub-element already used).
+         Draggable via the FAB's mousedown handler below; persisted to
+         localStorage and restored here as inline custom-property overrides
+         on #${ROOT_ID} so every fixed-position tray element that reads
+         these two vars moves together without each needing its own drag
+         logic. */
+      --margo-fab-right: 16px;
+      --margo-fab-bottom: 16px;
       font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       color: var(--margo-fg);
     }
@@ -3071,7 +3210,7 @@ function injectStyles(): void {
        the menu is closed is gated by [data-margo-fab-open] further down — z
        alone never makes them appear. */
     .margo-launcher {
-      position: fixed; bottom: 16px; right: 16px; z-index: 1000002;
+      position: fixed; bottom: var(--margo-fab-bottom); right: var(--margo-fab-right); z-index: 1000002;
       display: inline-flex; align-items: center; gap: 6px;
       height: 36px; padding: 0 14px;
       background: var(--margo-primary); color: var(--margo-primary-fg);
@@ -3085,7 +3224,7 @@ function injectStyles(): void {
     .margo-launcher:focus-visible { outline: 2px solid var(--margo-ring); outline-offset: 2px; }
     /* gap launcher sits to the left of the pin launcher, slightly subdued */
     .margo-launcher-gap {
-      right: 80px; bottom: 16px;
+      right: var(--margo-fab-right); bottom: var(--margo-fab-bottom);
       background: var(--margo-bg); color: var(--margo-fg);
       border: 1px solid var(--margo-border);
     }
@@ -3221,7 +3360,7 @@ function injectStyles(): void {
     }
     /* ——— panel (Card: header / content / actions / footer) ——— */
     .margo-panel {
-      position: fixed; right: 16px; bottom: 64px;
+      position: fixed; right: var(--margo-fab-right); bottom: calc(var(--margo-fab-bottom) + 48px);
       width: 380px; max-width: calc(100vw - 32px);
       background: var(--margo-bg); color: var(--margo-fg);
       border: 1px solid var(--margo-border);
@@ -3656,7 +3795,7 @@ function injectStyles(): void {
        lesser thing." Position set later alongside the rest of the tray
        stack so the order lives in one place. */
     .margo-inbox-toggle {
-      position: fixed; right: 16px; z-index: 1000002;
+      position: fixed; right: var(--margo-fab-right); z-index: 1000002;
       display: inline-flex; align-items: center; gap: 6px;
       height: 32px; padding: 0 12px;
       background: var(--margo-bg); color: var(--margo-fg);
@@ -3692,14 +3831,22 @@ function injectStyles(): void {
     [data-margo-hidden] [data-margo-highlight] { display: none !important; }
     /* ——— main FAB (pill, always visible) ——— */
     .margo-fab-main {
-      position: fixed; bottom: 16px; right: 16px; z-index: 1000002;
+      position: fixed; bottom: var(--margo-fab-bottom); right: var(--margo-fab-right); z-index: 1000002;
       height: 40px; padding: 0 14px 0 12px;
       display: inline-flex; align-items: center; gap: 8px;
       background: var(--margo-primary); color: var(--margo-primary-fg);
-      border: 0; border-radius: 9999px; cursor: pointer;
+      border: 0; border-radius: 9999px; cursor: grab;
       font: inherit; font-size: 13px; font-weight: 500;
       box-shadow: 0 4px 14px rgb(0 0 0 / .18);
       transition: background-color .12s, box-shadow .12s;
+    }
+    /* Applied for the duration of a drag (see the mousedown handler in
+       start()). Disables text selection so a fast drag doesn't select
+       page copy underneath the pointer, and forces the "grabbing" cursor
+       regardless of what's momentarily under it mid-drag. */
+    .margo-fab-dragging {
+      cursor: grabbing !important;
+      user-select: none;
     }
     /* Avatar + project name embedded into the Pin FAB itself, so the
        teammate sees the compact "avatar | project | Pin" pill in the
@@ -3849,9 +3996,9 @@ function injectStyles(): void {
        location-anchored comments, +request creates a network-call-
        anchored comment, inbox surfaces the existing thread list. Inbox
        sits at the top so it reads as "review" sitting above "create." */
-    .margo-launcher       { bottom: 64px;  right: 16px; }
-    .margo-launcher-gap   { bottom: 112px; right: 16px; }
-    .margo-inbox-toggle   { bottom: 208px; right: 16px; }
+    .margo-launcher       { bottom: calc(var(--margo-fab-bottom) + 48px);  right: var(--margo-fab-right); }
+    .margo-launcher-gap   { bottom: calc(var(--margo-fab-bottom) + 96px);  right: var(--margo-fab-right); }
+    .margo-inbox-toggle   { bottom: calc(var(--margo-fab-bottom) + 192px); right: var(--margo-fab-right); }
     /* ——— account popover — anchored above the FAB pill, opens when
        the user clicks the avatar chip. Holds identity recap + sign-out.
        Right-aligned to the pill so it hangs above-right where the
@@ -3862,7 +4009,7 @@ function injectStyles(): void {
        tray. Unobtrusive amber to convey "soft warning, not error" —
        the user's pin landed locally, it just hasn't reached the host. */
     .margo-sync-banner {
-      position: fixed; bottom: 64px; right: 16px;
+      position: fixed; bottom: calc(var(--margo-fab-bottom) + 48px); right: var(--margo-fab-right);
       z-index: 1000001;
       display: inline-flex; align-items: center; gap: 8px;
       padding: 6px 12px; border-radius: 9999px;
@@ -3885,9 +4032,9 @@ function injectStyles(): void {
     }
     /* When the tray is open, the banner needs to step up out of the way
        so it doesn't collide with the +pin / +gap / etc. buttons. */
-    [data-margo-fab-open] .margo-sync-banner { bottom: 256px; }
+    [data-margo-fab-open] .margo-sync-banner { bottom: calc(var(--margo-fab-bottom) + 240px); }
     .margo-account-popover {
-      position: fixed; bottom: 60px; right: 16px;
+      position: fixed; bottom: calc(var(--margo-fab-bottom) + 44px); right: var(--margo-fab-right);
       z-index: 1000002;
       width: 260px; max-width: calc(100vw - 32px);
       background: var(--margo-bg); color: var(--margo-fg);

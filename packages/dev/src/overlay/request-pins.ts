@@ -306,8 +306,8 @@ export const REQUEST_PINS_CSS = `
      create-style ones). Keep this in sync with the .margo-launcher-*
      positions in inject.ts. */
   position: fixed;
-  bottom: 160px;
-  right: 16px;
+  bottom: calc(var(--margo-fab-bottom) + 144px);
+  right: var(--margo-fab-right);
   height: 32px;
   padding: 0 12px;
   font-size: 12px;
