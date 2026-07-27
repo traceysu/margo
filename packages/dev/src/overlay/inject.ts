@@ -30,6 +30,7 @@ import {
 } from "./network.js";
 import type { TriggerInfo } from "../shared/types.js";
 import { installRequestLauncher, REQUEST_PINS_CSS } from "./request-pins.js";
+import { createLeadingTrailingThrottle } from "./leading-trailing-throttle.js";
 import type { Comment, CommentType, GitState } from "../shared/types.js";
 
 interface StartOptions {
@@ -244,6 +245,23 @@ export function start(opts: StartOptions): void {
     }
   };
 
+  // Storage mode declared by the plugin via the bootstrap script tag —
+  // available BEFORE any fetch, so a /__margo/me failure can't degrade
+  // a server-mode workspace into the local-mode git-identity prompt, and
+  // (below) so the sync-status poll can skip itself entirely in
+  // standalone mode without needing a network round-trip to find out
+  // there's nothing to sync. The plugin always emits this attribute in
+  // dev mode; older plugins (< 0.3.2) won't, in which case declaredStorage
+  // is null and both call sites fall back to their pre-existing behavior
+  // (poll; detect server-mode from /me instead).
+  const declaredStorage = (() => {
+    try {
+      const el = document.querySelector('script[data-margo-storage]') as HTMLElement | null;
+      const v = el?.dataset.margoStorage;
+      return v === 'standalone' || v === 'server' ? v : null;
+    } catch { return null; }
+  })();
+
   // Outbox sync indicator — server mode only. Polls /__margo/sync-status
   // and shows a small banner when writes are queued for retry (host
   // unreachable). Hidden when pending = 0. Sits above the FAB pill,
@@ -266,15 +284,56 @@ export function start(opts: StartOptions): void {
     }
     syncBanner.innerHTML = `<span class="margo-sync-dot" aria-hidden="true"></span>${pending} comment${pending === 1 ? '' : 's'} syncing…${error ? `<span class="margo-sync-error" title="${escapeHtml(error)}">⚠</span>` : ''}`;
   };
-  if (opts.mode === "dev") {
-    // Initial probe, then poll every 5s. Quiet failures — the banner
+  // Standalone mode has no remote host to fall behind on — pending is
+  // always 0, so polling at all would be pure waste. Skip starting the
+  // loop entirely rather than just polling it slowly.
+  if (opts.mode === "dev" && declaredStorage !== "standalone") {
+    // Adaptive cadence, not a flat interval: poll every 5s while there's
+    // something worth watching (pending writes, or a known error — either
+    // means the banner has live state to surface), and back off to every
+    // 20s once idle so an open tab doesn't hit the local dev server
+    // forever at full speed for no reason. Quiet failures — the banner
     // just stays whatever state it was last in.
+    const SYNC_POLL_FAST_MS = 5_000;
+    const SYNC_POLL_SLOW_MS = 20_000;
+    // Tracks the pending setTimeout so the visibilitychange listener below
+    // knows whether a poll is already scheduled (null = nothing pending,
+    // safe to resume immediately) — also doubles as the "are we paused"
+    // signal: while the tab is hidden, pollSyncStatus returns immediately
+    // without rescheduling, so this stays null until visibility resumes.
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    // Separate from pollTimer: pollTimer is nulled out as soon as a poll
+    // *starts* (before its fetch resolves), so a duplicate visibilitychange
+    // firing while that fetch is still in flight would otherwise pass the
+    // `pollTimer === null` check and kick off a second, overlapping poll.
+    // This flag covers exactly that in-flight window.
+    let pollInFlight = false;
     const pollSyncStatus = async (): Promise<void> => {
-      const status = await sync.getSyncStatus();
-      if (status) renderSyncBanner(status.pending, status.lastError);
+      if (pollInFlight) return;
+      pollInFlight = true;
+      pollTimer = null;
+      try {
+        // No one's watching — don't bother the local dev server. The
+        // visibilitychange listener below resumes this the moment the tab
+        // is looked at again.
+        if (document.hidden) return;
+        const status = await sync.getSyncStatus();
+        let nextDelay = SYNC_POLL_SLOW_MS;
+        if (status) {
+          renderSyncBanner(status.pending, status.lastError);
+          if (status.pending > 0 || status.lastError) nextDelay = SYNC_POLL_FAST_MS;
+        } else {
+          nextDelay = SYNC_POLL_FAST_MS; // fetch failed — stay eager to recover
+        }
+        pollTimer = setTimeout(() => void pollSyncStatus(), nextDelay);
+      } finally {
+        pollInFlight = false;
+      }
     };
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && pollTimer === null) void pollSyncStatus();
+    });
     void pollSyncStatus();
-    setInterval(() => void pollSyncStatus(), 5_000);
   }
 
   const renderRemoteBanner = () => {
@@ -299,6 +358,26 @@ export function start(opts: StartOptions): void {
     });
   };
 
+  // created/updated/deleted SSE events fire once per changed comment, so a
+  // bulk resolve/delete (which patches/deletes comments one at a time)
+  // broadcasts one event per item. Without coalescing, each of those would
+  // trigger its own refetchAndRender + refreshGitState — a burst of N items
+  // becoming N refetches. This collapses any such burst down to a leading
+  // call (so a single change still reflects near-instantly) plus at most
+  // one trailing call once the burst goes quiet.
+  let pendingPanelEvent: { id: string; type: "created" | "updated" } | null = null;
+  const scheduleBurstRefresh = createLeadingTrailingThrottle(() => {
+    const evt = pendingPanelEvent;
+    pendingPanelEvent = null;
+    void refetchAndRender(store, renderPins).then(() => {
+      // See the per-event comment below for why this is skipped for 'deleted'.
+      if (evt) refreshOpenPanelThreadIfMatches(store, evt.id);
+    });
+    // A new comment file probably means a teammate pushed; their push may
+    // have advanced our HEAD via the background pull. Refresh git state too.
+    void refreshGitState();
+  }, 300, 2_000);
+
   sync.addEventListener("event", (ev) => {
     const e = (ev as CustomEvent<SyncEvent>).detail;
     if (e.type === "snapshot") {
@@ -309,19 +388,17 @@ export function start(opts: StartOptions): void {
     // For created / updated / deleted, naive refetch keeps things simple in v0.
     // Optimization (delta fetches) deferred.
     if (e.type === "created" || e.type === "updated" || e.type === "deleted") {
-      void refetchAndRender(store, renderPins).then(() => {
-        // If the panel is open for the comment that just changed (e.g. the
-        // user just submitted a reply, or a teammate did), surgically update
-        // its thread so the user sees the new content without losing their
-        // place. Skipped for 'deleted' — the panel's outside-click handler
-        // already cleans up if the user navigates away.
-        if (e.type === "updated" || e.type === "created") {
-          refreshOpenPanelThreadIfMatches(store, e.id);
-        }
-      });
-      // A new comment file probably means a teammate pushed; their push may
-      // have advanced our HEAD via the background pull. Refresh git state too.
-      void refreshGitState();
+      // If the panel is open for the comment that just changed (e.g. the
+      // user just submitted a reply, or a teammate did), surgically update
+      // its thread so the user sees the new content without losing their
+      // place. Skipped for 'deleted' — the panel's outside-click handler
+      // already cleans up if the user navigates away. Tracked here (outside
+      // the throttle) so the *last* relevant event in a burst is the one
+      // that wins once the coalesced refetch actually lands.
+      if (e.type === "updated" || e.type === "created") {
+        pendingPanelEvent = { id: e.id, type: e.type };
+      }
+      scheduleBurstRefresh();
     }
     if (e.type === "remote-changes") {
       remoteIncoming =
@@ -336,20 +413,6 @@ export function start(opts: StartOptions): void {
       renderRemoteBanner();
     }
   });
-
-  // Storage mode declared by the plugin via the bootstrap script tag —
-  // available BEFORE any fetch, so a /__margo/me failure can't degrade
-  // a server-mode workspace into the local-mode git-identity prompt.
-  // The plugin always emits this attribute in dev mode; older plugins
-  // (< 0.3.2) won't, in which case we fall through to /me-based
-  // detection (the previous behavior).
-  const declaredStorage = (() => {
-    try {
-      const el = document.querySelector('script[data-margo-storage]') as HTMLElement | null;
-      const v = el?.dataset.margoStorage;
-      return v === 'standalone' || v === 'server' ? v : null;
-    } catch { return null; }
-  })();
 
   sync.start();
   if (opts.mode === "dev") {
